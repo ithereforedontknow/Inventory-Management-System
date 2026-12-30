@@ -27,10 +27,10 @@ function formatTime(ts) {
 }
 
 async function authFetch(url, options = {}) {
-  const token = localStorage.getItem("sp_token");
   return fetch(url, {
     ...options,
-    headers: { Authorization: `Bearer ${token}`, ...options.headers },
+    credentials: "include",
+    headers: { ...options.headers },
   });
 }
 
@@ -75,13 +75,14 @@ export default function Backups() {
 
   async function downloadBackup(filename) {
     try {
-      const res = await authFetch(`/api/backup/${filename}`);
+      const res = await authFetch(`/api/backup/${encodeURIComponent(filename)}`);
       if (!res.ok) throw new Error();
       const blob = await res.blob();
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = filename;
+      a.download = filename.replace(/\.enc$/, "");
       a.click();
+      URL.revokeObjectURL(a.href);
       toast.success("Download started");
     } catch {
       toast.error("Download failed");
@@ -90,7 +91,7 @@ export default function Backups() {
 
   async function confirmDelete() {
     try {
-      const res = await authFetch(`/api/backup/${deleteTarget}`, {
+      const res = await authFetch(`/api/backup/${encodeURIComponent(deleteTarget)}`, {
         method: "DELETE",
       });
       if (!res.ok) throw new Error();
@@ -113,7 +114,7 @@ export default function Backups() {
           </h1>
           <p className="text-base-content/50 mt-1 font-mono text-xs sm:text-sm">
             {backups.length} backup{backups.length !== 1 ? "s" : ""} stored ·
-            JSON format
+            encrypted
           </p>
         </div>
         <div className="flex gap-2">
@@ -145,12 +146,13 @@ export default function Backups() {
         <Database size={16} className="text-primary flex-shrink-0 mt-0.5" />
         <div className="text-sm text-base-content/60 space-y-1">
           <p>
-            Backups are full JSON snapshots of all database tables: inventory,
-            transactions, purchase details, users, and audit log.
+            Backups are full snapshots of all database tables encrypted with
+            AES-256-GCM: inventory, transactions, purchase details, users, and
+            audit log.
           </p>
           <p className="text-xs font-mono text-base-content/40">
-            Stored in <code>/backups/</code> on the server. Download and store
-            copies off-server for safety.
+            Downloads are decrypted in transit and require an authenticated
+            admin session. Store copies off-server for safety.
           </p>
         </div>
       </div>

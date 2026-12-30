@@ -25,6 +25,7 @@ const EMPTY_FORM = {
   date: format(new Date(), "yyyy-MM-dd"),
   transaction_type: "Purchased",
   quantity: "",
+  supplier_name: "",
   invoice_number: "",
   notes: "",
 };
@@ -40,6 +41,10 @@ const txRules = {
   date: (v) => rules.required("Date")(v) || rules.dateFormat("Date")(v),
   quantity: (v) =>
     rules.required("Quantity")(v) || rules.positiveInt("Quantity")(v),
+  supplier_name: (v, all) =>
+    all.transaction_type === "Purchased" && !String(v || "").trim()
+      ? "Supplier name is required for purchases"
+      : null,
   invoice_number: rules.maxLength(100, "Invoice number"),
   notes: rules.maxLength(1000, "Notes"),
 };
@@ -100,7 +105,25 @@ function TransactionModal({ tx, onClose, onSaved }) {
     useValidation(txRules);
 
   useEffect(() => {
-    api.getInventory({ limit: 200 }).then((r) => setInventoryList(r.data));
+    let cancelled = false;
+    async function loadInventory() {
+      const all = [];
+      let page = 1;
+      let pages = 1;
+      do {
+        const res = await api.getInventory({ page, limit: 100 });
+        all.push(...res.data);
+        pages = res.pages;
+        page += 1;
+      } while (page <= pages);
+      if (!cancelled) setInventoryList(all);
+    }
+    loadInventory().catch(() => {
+      if (!cancelled) toast.error("Failed to load inventory items");
+    });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const set = (key, val) => {
@@ -113,11 +136,24 @@ function TransactionModal({ tx, onClose, onSaved }) {
     if (!validate(form)) return;
     setSaving(true);
     try {
+      const payload = {
+        inventory_id: Number(form.inventory_id),
+        transaction_type: form.transaction_type,
+        date: form.date,
+        quantity: Number(form.quantity),
+        invoice_number: form.invoice_number?.trim() || null,
+        notes: form.notes?.trim() || null,
+        supplier_name:
+          form.transaction_type === "Purchased"
+            ? form.supplier_name?.trim() || null
+            : null,
+      };
+
       if (tx?.id) {
-        await api.updateTransaction(tx.id, form);
+        await api.updateTransaction(tx.id, payload);
         toast.success("Transaction updated");
       } else {
-        await api.createTransaction(form);
+        await api.createTransaction(payload);
         toast.success("Transaction recorded");
       }
       onSaved();
@@ -302,14 +338,17 @@ function TransactionModal({ tx, onClose, onSaved }) {
 }
 
 function downloadCSV(url, filename) {
-  const token = localStorage.getItem("sp_token");
-  fetch(url, { headers: { Authorization: `Bearer ${token}` } })
-    .then((r) => r.blob())
+  fetch(url, { credentials: "include" })
+    .then((r) => {
+      if (!r.ok) throw new Error();
+      return r.blob();
+    })
     .then((blob) => {
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
       a.download = filename;
       a.click();
+      URL.revokeObjectURL(a.href);
     })
     .catch(() => toast.error("Export failed"));
 }
@@ -403,15 +442,16 @@ export default function Transactions() {
             <Download size={14} />
             <span className="hidden sm:inline">Export</span>
           </button>
-          {/* All roles can add */}
-          <button
-            className="btn btn-primary btn-sm sm:btn-md gap-2"
-            onClick={() => setModal("add")}
-          >
-            <Plus size={15} />
-            <span className="hidden sm:inline">New Transaction</span>
-            <span className="sm:hidden">New</span>
-          </button>
+          {canEdit && (
+            <button
+              className="btn btn-primary btn-sm sm:btn-md gap-2"
+              onClick={() => setModal("add")}
+            >
+              <Plus size={15} />
+              <span className="hidden sm:inline">New Transaction</span>
+              <span className="sm:hidden">New</span>
+            </button>
+          )}
         </div>
       </div>
 

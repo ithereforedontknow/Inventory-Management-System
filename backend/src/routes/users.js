@@ -4,129 +4,149 @@ const pool = require("../db/pool");
 const { requireAuth } = require("../Middleware/auth");
 const { requireRole } = require("../Middleware/requireRole");
 const { auditLog } = require("../helpers/auditHelper");
+const {
+  createUserSchema,
+  idSchema,
+  passwordSchema,
+  roleSchema,
+  safeParseWithResponse,
+} = require("../validation");
 
 const router = express.Router();
 router.use(requireAuth);
 router.use(requireRole("admin"));
 
-const VALID_ROLES = ["admin", "manager", "viewer"];
-
 // GET /api/users
-router.get("/", async (req, res) => {
+router.get("/", async (req, res, next) => {
   try {
     const [rows] = await pool.query(
       "SELECT id, username, role, is_active, last_login, created_at FROM users ORDER BY created_at ASC",
     );
     res.json({ data: rows });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Internal server error" });
+    next(err);
   }
 });
 
 // POST /api/users — create user
-router.post("/", async (req, res) => {
+router.post("/", async (req, res, next) => {
+  const parsed = safeParseWithResponse(createUserSchema, req.body);
+  if (!parsed.ok) return res.status(422).json({ errors: parsed.errors });
+
+  const { username, password, role } = parsed.data;
+  const conn = await pool.getConnection();
+
   try {
-    const { username, password, role } = req.body;
-    const errors = {};
-
-    if (!username?.trim()) errors.username = ["Username is required"];
-    else if (username.trim().length > 100)
-      errors.username = ["Username must be 100 characters or less"];
-    else if (!/^[a-zA-Z0-9_\-\.]+$/.test(username.trim()))
-      errors.username = [
-        "Username can only contain letters, numbers, underscores, hyphens, and dots",
-      ];
-    if (!password) errors.password = ["Password is required"];
-    else if (password.length < 8)
-      errors.password = ["Password must be at least 8 characters"];
-    if (!VALID_ROLES.includes(role)) errors.role = ["Invalid role"];
-
-    if (Object.keys(errors).length) return res.status(422).json({ errors });
-
-    const [[{ count }]] = await pool.query(
-      "SELECT COUNT(*) as count FROM users WHERE username = ?",
-      [username.trim()],
-    );
-    if (count > 0)
-      return res
-        .status(409)
-        .json({ errors: { username: ["Username already taken"] } });
-
+    await conn.beginTransaction();
     const hash = await bcrypt.hash(password, 12);
-    const [result] = await pool.query(
+    const [result] = await conn.execute(
       "INSERT INTO users (username, password_hash, role, is_active) VALUES (?, ?, ?, 1)",
-      [username.trim(), hash, role],
+      [username, hash, role],
     );
-
     await auditLog(
+      conn,
       req.user,
       "CREATE",
       "user",
       result.insertId,
-      `User created: ${username.trim()} (role: ${role})`,
+      `User created: ${username} (role: ${role})`,
     );
-
-    res.status(201).json({ id: result.insertId, message: "User created" });
+    await conn.commit();
+    return res.status(201).json({ id: result.insertId, message: "User created" });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Internal server error" });
+    await conn.rollback().catch(() => {});
+    if (err.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({
+        errors: { username: ["Username already taken"] },
+      });
+    }
+    return next(err);
+  } finally {
+    conn.release();
   }
 });
 
 // PATCH /api/users/:id/toggle — activate / deactivate
-router.patch("/:id/toggle", async (req, res) => {
-  try {
-    const id = parseInt(req.params.id);
+router.patch("/:id/toggle", async (req, res, next) => {
+  const parsedId = idSchema.safeParse(req.params.id);
+  if (!parsedId.success) return res.status(400).json({ error: "Invalid user ID" });
+  const id = parsedId.data;
 
-    if (id === req.user.id) {
-      return res
-        .status(400)
-        .json({ error: "You cannot deactivate your own account" });
+  if (id === req.user.id) {
+    return res.status(400).json({ error: "You cannot deactivate your own account" });
+  }
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [[user]] = await conn.execute(
+      "SELECT id, username, is_active FROM users WHERE id = ? FOR UPDATE",
+      [id],
+    );
+    if (!user) {
+      await conn.rollback();
+      return res.status(404).json({ error: "User not found" });
     }
 
-    const [[user]] = await pool.query("SELECT * FROM users WHERE id = ?", [id]);
-    if (!user) return res.status(404).json({ error: "User not found" });
-
     const newStatus = user.is_active ? 0 : 1;
-    await pool.query("UPDATE users SET is_active = ? WHERE id = ?", [
-      newStatus,
-      id,
-    ]);
+    await conn.execute(
+      "UPDATE users SET is_active = ?, token_version = token_version + 1 WHERE id = ?",
+      [newStatus, id],
+    );
 
     const action = newStatus ? "activated" : "deactivated";
     await auditLog(
+      conn,
       req.user,
       "UPDATE",
       "user",
       id,
       `User ${action}: ${user.username}`,
     );
-
-    res.json({ message: `User ${action}`, is_active: newStatus });
+    await conn.commit();
+    return res.json({ message: `User ${action}`, is_active: newStatus });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Internal server error" });
+    await conn.rollback().catch(() => {});
+    return next(err);
+  } finally {
+    conn.release();
   }
 });
 
 // PATCH /api/users/:id/role — change role
-router.patch("/:id/role", async (req, res) => {
+router.patch("/:id/role", async (req, res, next) => {
+  const parsedId = idSchema.safeParse(req.params.id);
+  if (!parsedId.success) return res.status(400).json({ error: "Invalid user ID" });
+  const id = parsedId.data;
+
+  const parsedRole = roleSchema.safeParse(req.body?.role);
+  if (!parsedRole.success) {
+    return res.status(422).json({ errors: { role: ["Invalid role"] } });
+  }
+  const role = parsedRole.data;
+
+  if (id === req.user.id) {
+    return res.status(400).json({ error: "You cannot change your own role" });
+  }
+
+  const conn = await pool.getConnection();
   try {
-    const id = parseInt(req.params.id);
-    const { role } = req.body;
+    await conn.beginTransaction();
+    const [[user]] = await conn.execute(
+      "SELECT id, username, role FROM users WHERE id = ? FOR UPDATE",
+      [id],
+    );
+    if (!user) {
+      await conn.rollback();
+      return res.status(404).json({ error: "User not found" });
+    }
 
-    if (!VALID_ROLES.includes(role))
-      return res.status(422).json({ error: "Invalid role" });
-    if (id === req.user.id)
-      return res.status(400).json({ error: "You cannot change your own role" });
-
-    const [[user]] = await pool.query("SELECT * FROM users WHERE id = ?", [id]);
-    if (!user) return res.status(404).json({ error: "User not found" });
-
-    await pool.query("UPDATE users SET role = ? WHERE id = ?", [role, id]);
-
+    await conn.execute(
+      "UPDATE users SET role = ?, token_version = token_version + 1 WHERE id = ?",
+      [role, id],
+    );
     await auditLog(
+      conn,
       req.user,
       "UPDATE",
       "user",
@@ -134,49 +154,62 @@ router.patch("/:id/role", async (req, res) => {
       `Role changed for ${user.username}`,
       { role: [user.role, role] },
     );
-
-    res.json({ message: "Role updated" });
+    await conn.commit();
+    return res.json({ message: "Role updated" });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Internal server error" });
+    await conn.rollback().catch(() => {});
+    return next(err);
+  } finally {
+    conn.release();
   }
 });
 
 // POST /api/users/:id/reset-password
-router.post("/:id/reset-password", async (req, res) => {
-  try {
-    const id = parseInt(req.params.id);
-    const { new_password } = req.body;
+router.post("/:id/reset-password", async (req, res, next) => {
+  const parsedId = idSchema.safeParse(req.params.id);
+  if (!parsedId.success) return res.status(400).json({ error: "Invalid user ID" });
 
-    if (!new_password || new_password.length < 8) {
-      return res
-        .status(422)
-        .json({
-          errors: { new_password: ["Password must be at least 8 characters"] },
-        });
+  const parsedPassword = safeParseWithResponse(
+    passwordSchema,
+    req.body?.new_password,
+  );
+  if (!parsedPassword.ok) {
+    return res.status(422).json({ errors: { new_password: parsedPassword.errors } });
+  }
+
+  const id = parsedId.data;
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [[user]] = await conn.execute(
+      "SELECT id, username FROM users WHERE id = ? FOR UPDATE",
+      [id],
+    );
+    if (!user) {
+      await conn.rollback();
+      return res.status(404).json({ error: "User not found" });
     }
 
-    const [[user]] = await pool.query("SELECT * FROM users WHERE id = ?", [id]);
-    if (!user) return res.status(404).json({ error: "User not found" });
-
-    const hash = await bcrypt.hash(new_password, 12);
-    await pool.query("UPDATE users SET password_hash = ? WHERE id = ?", [
-      hash,
-      id,
-    ]);
-
+    const hash = await bcrypt.hash(parsedPassword.data, 12);
+    await conn.execute(
+      "UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?",
+      [hash, id],
+    );
     await auditLog(
+      conn,
       req.user,
       "UPDATE",
       "user",
       id,
       `Password reset for user: ${user.username}`,
     );
-
-    res.json({ message: "Password reset successfully" });
+    await conn.commit();
+    return res.json({ message: "Password reset successfully" });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Internal server error" });
+    await conn.rollback().catch(() => {});
+    return next(err);
+  } finally {
+    conn.release();
   }
 });
 

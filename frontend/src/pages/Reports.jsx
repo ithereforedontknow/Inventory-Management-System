@@ -35,6 +35,41 @@ const COLORS = [
   "#06b6d4",
 ];
 
+const escapeHtml = (value) =>
+  String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[ch]);
+
+async function fetchAllTransactions(params) {
+  const all = [];
+  let page = 1;
+  let pages = 1;
+  do {
+    const res = await api.getTransactions({ ...params, page, limit: 100 });
+    all.push(...res.data);
+    pages = res.pages;
+    page += 1;
+  } while (page <= pages);
+  return all;
+}
+
+async function fetchAllInventory(params = {}) {
+  const all = [];
+  let page = 1;
+  let pages = 1;
+  do {
+    const res = await api.getInventory({ ...params, page, limit: 100 });
+    all.push(...res.data);
+    pages = res.pages;
+    page += 1;
+  } while (page <= pages);
+  return all;
+}
+
 const CustomTooltip = ({ active, payload, label }) => {
   if (active && payload?.length) {
     return (
@@ -52,8 +87,7 @@ const CustomTooltip = ({ active, payload, label }) => {
 };
 
 function downloadCSV(url, filename) {
-  const token = localStorage.getItem("sp_token");
-  fetch(url, { headers: { Authorization: `Bearer ${token}` } })
+  fetch(url, { credentials: "include" })
     .then((r) => {
       if (!r.ok) throw new Error();
       return r.blob();
@@ -63,6 +97,7 @@ function downloadCSV(url, filename) {
       a.href = URL.createObjectURL(blob);
       a.download = filename;
       a.click();
+      URL.revokeObjectURL(a.href);
       toast.success("Download started");
     })
     .catch(() => toast.error("Export failed"));
@@ -80,12 +115,12 @@ function printReorderSuggestions(lowStock) {
     .map(
       (item) => `
     <tr>
-      <td>${item.name}</td>
+      <td>${escapeHtml(item.name)}</td>
       <td class="${parseInt(item.count_ending) < 0 ? "neg" : "warn"}">${parseInt(item.count_ending)}</td>
       <td>${parseFloat(item.reorder_point).toFixed(0)}</td>
       <td>${parseFloat(item.safety_stock).toFixed(0)}</td>
-      <td>${item.lead_time}d</td>
-      <td class="suggested">${item.suggested_order} units</td>
+      <td>${Number(item.lead_time)}d</td>
+      <td class="suggested">${Number(item.suggested_order)} units</td>
     </tr>
   `,
     )
@@ -128,7 +163,7 @@ function printReorderSuggestions(lowStock) {
       <div class="header">
         <div>
           <div class="title">Reorder Suggestions</div>
-          <div class="subtitle">Items where ending stock ≤ reorder point</div>
+          <div class="subtitle">Items where ending stock is below the reorder point</div>
         </div>
         <div class="meta">
           <div>Generated: ${date}</div>
@@ -157,6 +192,10 @@ function printReorderSuggestions(lowStock) {
   `;
 
   const win = window.open("", "_blank", "width=900,height=700");
+  if (!win) {
+    toast.error("Popup blocked — allow popups to print the report");
+    return;
+  }
   win.document.write(html);
   win.document.close();
   win.focus();
@@ -178,15 +217,15 @@ export default function Reports() {
   const fetchData = useCallback(async () => {
     setLoading(true);
     try {
-      const params = { limit: 1000, page: 1 };
+      const params = {};
       if (dateFrom) params.date_from = dateFrom;
       if (dateTo) params.date_to = dateTo;
-      const [inv, txRes] = await Promise.all([
-        api.getInventory({ limit: 200 }),
-        api.getTransactions(params),
+      const [inv, txs] = await Promise.all([
+        fetchAllInventory(),
+        fetchAllTransactions(params),
       ]);
-      setInventory(inv.data);
-      setTransactions(txRes.data);
+      setInventory(inv);
+      setTransactions(txs);
     } catch {
       toast.error("Failed to load report data");
     } finally {
@@ -229,7 +268,7 @@ export default function Reports() {
     .filter(
       (i) =>
         parseFloat(i.reorder_point) > 0 &&
-        parseInt(i.count_ending) <= parseFloat(i.reorder_point),
+        parseInt(i.count_ending) < parseFloat(i.reorder_point),
     )
     .map((i) => ({
       ...i,

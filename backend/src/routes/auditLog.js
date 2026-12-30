@@ -1,29 +1,44 @@
 const express = require("express");
 const pool = require("../db/pool");
 const { requireAuth } = require("../Middleware/auth");
+const { requireRole } = require("../Middleware/requireRole");
+const {
+  dateSchema,
+  paginationSchema,
+  safeParseWithResponse,
+} = require("../validation");
 
 const router = express.Router();
 router.use(requireAuth);
+router.use(requireRole("manager"));
 
-const VALID_ACTIONS = ["CREATE", "UPDATE", "DELETE"];
-const VALID_ENTITIES = ["inventory", "transaction", "user"];
+const VALID_ACTIONS = ["CREATE", "UPDATE", "DELETE", "LOGIN", "EXPORT", "BACKUP"];
+const VALID_ENTITIES = ["inventory", "transaction", "user", "auth", "backup", "export"];
 
 // GET /api/audit-log
-router.get("/", async (req, res) => {
+router.get("/", async (req, res, next) => {
   try {
-    const page = Math.max(1, parseInt(req.query.page || "1"));
-    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit || "25")));
+    const parsedPage = safeParseWithResponse(paginationSchema, {
+      page: req.query.page,
+      limit: req.query.limit ?? 25,
+    });
+    if (!parsedPage.ok) return res.status(422).json({ errors: parsedPage.errors });
+
+    const { page, limit } = parsedPage.data;
     const offset = (page - 1) * limit;
 
-    const action = VALID_ACTIONS.includes(req.query.action)
-      ? req.query.action
-      : null;
-    const entity = VALID_ENTITIES.includes(req.query.entity)
-      ? req.query.entity
-      : null;
-    const userId = req.query.user_id ? parseInt(req.query.user_id) : null;
-    const from = req.query.date_from || null;
-    const to = req.query.date_to || null;
+    const action = VALID_ACTIONS.includes(req.query.action) ? req.query.action : null;
+    const entity = VALID_ENTITIES.includes(req.query.entity) ? req.query.entity : null;
+    const userId = req.query.user_id ? Number.parseInt(req.query.user_id, 10) : null;
+    const from = typeof req.query.date_from === "string" ? req.query.date_from : null;
+    const to = typeof req.query.date_to === "string" ? req.query.date_to : null;
+
+    if (
+      (from && !dateSchema.safeParse(from).success) ||
+      (to && !dateSchema.safeParse(to).success)
+    ) {
+      return res.status(422).json({ error: "Dates must be valid YYYY-MM-DD dates" });
+    }
 
     const conditions = [];
     const params = [];
@@ -36,7 +51,7 @@ router.get("/", async (req, res) => {
       conditions.push("entity = ?");
       params.push(entity);
     }
-    if (userId) {
+    if (userId && Number.isInteger(userId) && userId > 0) {
       conditions.push("user_id = ?");
       params.push(userId);
     }
@@ -49,10 +64,10 @@ router.get("/", async (req, res) => {
       params.push(to);
     }
 
-    const where = conditions.length ? "WHERE " + conditions.join(" AND ") : "";
+    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
 
     const [[{ total }]] = await pool.query(
-      `SELECT COUNT(*) as total FROM audit_log ${where}`,
+      `SELECT COUNT(*) AS total FROM audit_log ${where}`,
       params,
     );
 
@@ -72,8 +87,7 @@ router.get("/", async (req, res) => {
       pages: Math.ceil(total / limit),
     });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Internal server error" });
+    next(err);
   }
 });
 

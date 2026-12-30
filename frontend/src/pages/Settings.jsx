@@ -566,8 +566,9 @@ export default function Settings() {
     setSaving(true);
     try {
       await api.changePassword(form);
-      toast.success("Password changed successfully");
+      toast.success("Password changed. Please sign in again.");
       setForm({ current_password: "", new_password: "", confirm_password: "" });
+      await logout();
     } catch (err) {
       if (err.validationErrors) applyServerErrors(err.validationErrors);
       else toast.error(err.message);

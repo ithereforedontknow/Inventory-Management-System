@@ -1,20 +1,27 @@
 const BASE_URL = "/api";
 
 async function request(path, options = {}) {
-  const token = localStorage.getItem("sp_token");
   const headers = {
     "Content-Type": "application/json",
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...options.headers,
   };
 
-  const res = await fetch(`${BASE_URL}${path}`, { ...options, headers });
+  const res = await fetch(`${BASE_URL}${path}`, {
+    ...options,
+    credentials: "include",
+    headers,
+  });
 
   // Session expired or invalid token
   if (res.status === 401) {
-    localStorage.removeItem("sp_token");
-    window.location.href = "/login";
-    return;
+    const isAuthProbe = path === "/auth/login" || path === "/auth/me" || path === "/auth/logout";
+    if (!isAuthProbe && window.location.pathname !== "/login") {
+      window.location.href = "/login";
+    }
+    const body = await res.json().catch(() => ({}));
+    const err = new Error(body.error || "Authentication required");
+    err.status = 401;
+    throw err;
   }
 
   // Rate limited
@@ -40,6 +47,7 @@ export const api = {
   // ── Auth ──────────────────────────────────────────────────────────────────
   login: (data) =>
     request("/auth/login", { method: "POST", body: JSON.stringify(data) }),
+  logout: () => request("/auth/logout", { method: "POST" }),
   me: () => request("/auth/me"),
   changePassword: (data) =>
     request("/auth/change-password", {
@@ -107,5 +115,5 @@ export const api = {
   getBackups: () => request("/backup"),
   createBackup: () => request("/backup", { method: "POST" }),
   deleteBackup: (filename) =>
-    request(`/backup/${filename}`, { method: "DELETE" }),
+    request(`/backup/${encodeURIComponent(filename)}`, { method: "DELETE" }),
 };

@@ -1,24 +1,61 @@
-const jwt = require('jsonwebtoken')
+const jwt = require("jsonwebtoken");
+const pool = require("../db/pool");
+const config = require("../config");
 
-const SECRET = process.env.JWT_SECRET || 'changeme-use-a-real-secret'
+const TOKEN_COOKIE = "sp_session";
+const TOKEN_OPTIONS = {
+  algorithm: "HS256",
+  issuer: "stockpilot",
+  audience: "stockpilot-web",
+};
 
 function signToken(payload) {
-  const hours = parseInt(process.env.JWT_EXPIRY_HOURS || '8')
-  return jwt.sign(payload, SECRET, { expiresIn: `${hours}h` })
+  return jwt.sign(payload, config.JWT_SECRET, {
+    ...TOKEN_OPTIONS,
+    expiresIn: `${config.JWT_EXPIRY_HOURS}h`,
+  });
 }
 
-function requireAuth(req, res, next) {
-  const header = req.headers['authorization'] || ''
-  if (!header.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Authentication required' })
+function extractToken(req) {
+  if (req.cookies?.[TOKEN_COOKIE]) return req.cookies[TOKEN_COOKIE];
+  const header = req.headers.authorization || "";
+  if (header.startsWith("Bearer ")) return header.slice(7);
+  return null;
+}
+
+async function requireAuth(req, res, next) {
+  const token = extractToken(req);
+  if (!token) {
+    return res.status(401).json({ error: "Authentication required" });
   }
-  const token = header.slice(7)
+
+  let claims;
   try {
-    req.user = jwt.verify(token, SECRET)
-    next()
+    claims = jwt.verify(token, config.JWT_SECRET, TOKEN_OPTIONS);
   } catch {
-    return res.status(401).json({ error: 'Invalid or expired token' })
+    return res.status(401).json({ error: "Invalid or expired token" });
+  }
+
+  try {
+    const [[user]] = await pool.execute(
+      `SELECT id, username, role, is_active, token_version
+       FROM users WHERE id = ?`,
+      [claims.id],
+    );
+
+    if (!user || !user.is_active || user.token_version !== claims.tv) {
+      return res.status(401).json({ error: "Session is no longer valid" });
+    }
+
+    req.user = {
+      id: user.id,
+      username: user.username,
+      role: user.role,
+    };
+    return next();
+  } catch (err) {
+    return next(err);
   }
 }
 
-module.exports = { signToken, requireAuth }
+module.exports = { signToken, requireAuth, TOKEN_COOKIE };

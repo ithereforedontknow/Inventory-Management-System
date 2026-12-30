@@ -401,6 +401,7 @@ export default function Inventory() {
         page,
         limit,
         search: debouncedSearch,
+        ...(statusFilter ? { status: statusFilter } : {}),
       });
       setItems(res.data);
       setTotal(res.total);
@@ -410,7 +411,7 @@ export default function Inventory() {
     } finally {
       setLoading(false);
     }
-  }, [page, limit, debouncedSearch]);
+  }, [page, limit, debouncedSearch, statusFilter]);
 
   useEffect(() => {
     fetchItems();
@@ -442,16 +443,8 @@ export default function Inventory() {
         )
       : 0;
 
-  const visibleItems = statusFilter
-    ? items.filter((item) => {
-        if (statusFilter === "negative") return isNegative(item);
-        if (statusFilter === "low")
-          return !isNegative(item) && isLowStock(item);
-        if (statusFilter === "ok")
-          return !isNegative(item) && !isLowStock(item);
-        return true;
-      })
-    : items;
+  // Status filtering is performed by the API so total/pages are correct.
+  const visibleItems = items;
 
   const hasFilters = search || statusFilter;
 
@@ -478,14 +471,16 @@ export default function Inventory() {
             {total} items tracked
           </p>
         </div>
-        <button
-          className="btn btn-primary btn-sm sm:btn-md gap-2"
-          onClick={() => setModal("add")}
-        >
-          <Plus size={15} />
-          <span className="hidden sm:inline">Add Item</span>
-          <span className="sm:hidden">Add</span>
-        </button>
+        {canEdit && (
+          <button
+            className="btn btn-primary btn-sm sm:btn-md gap-2"
+            onClick={() => setModal("add")}
+          >
+            <Plus size={15} />
+            <span className="hidden sm:inline">Add Item</span>
+            <span className="sm:hidden">Add</span>
+          </button>
+        )}
       </div>
 
       {/* Search + Status filter + Column toggle */}
@@ -937,8 +932,8 @@ export default function Inventory() {
       {deleteTarget && (
         <ConfirmModal
           title="Delete Item"
-          message={`Delete "${deleteTarget.name}"? All related transactions will also be permanently removed.`}
-          confirmLabel="Delete Item"
+          message={`Archive "${deleteTarget.name}"? It will be removed from active inventory, while its transaction history is preserved.`}
+          confirmLabel="Archive Item"
           onConfirm={confirmDelete}
           onCancel={() => setDeleteTarget(null)}
         />

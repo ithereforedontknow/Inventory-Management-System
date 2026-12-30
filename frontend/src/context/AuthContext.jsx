@@ -7,29 +7,31 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(undefined); // undefined = loading, null = not logged in
 
   useEffect(() => {
-    const token = localStorage.getItem("sp_token");
-    if (!token) {
-      setUser(null);
-      return;
-    }
+    let cancelled = false;
     api
       .me()
-      .then(setUser)
+      .then((currentUser) => {
+        if (!cancelled) setUser(currentUser);
+      })
       .catch(() => {
-        localStorage.removeItem("sp_token");
-        setUser(null);
+        if (!cancelled) setUser(null);
       });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   async function login(username, password) {
     const res = await api.login({ username, password });
-    localStorage.setItem("sp_token", res.token);
     setUser(res.user);
   }
 
-  function logout() {
-    localStorage.removeItem("sp_token");
-    setUser(null);
+  async function logout() {
+    try {
+      await api.logout();
+    } finally {
+      setUser(null);
+    }
   }
 
   return (
